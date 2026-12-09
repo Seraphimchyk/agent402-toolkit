@@ -69,6 +69,25 @@ SYSTEM_PROMPT = (
 )
 
 
+POST_SETTLE_BALANCE_FOLLOWUP = (
+    "On-chain settlement completed, but you have not queried your live wallet "
+    "after settlement finished, so any post-settlement figure in your draft "
+    "was only an estimate that omitted the forfeited bond payout. Read your "
+    "current live wallet balance now and give an updated summary with your "
+    "starting, post-open, and actual post-settlement buyer USDC balances, the "
+    "settlement payout delta, overall net USDC change, and the settlement "
+    "transaction signature."
+)
+
+POST_DELIVERED_SETTLE_FOLLOWUP = (
+    "On-chain settlement completed, but you have not queried your live wallet "
+    "after settlement finished. Read your current live wallet balance now and "
+    "give an updated summary with the verified work, your starting and actual "
+    "final buyer USDC balances, the exact total net USDC change, and the "
+    "transaction signatures."
+)
+
+
 @dataclass
 class ToolEvent:
     name: str
@@ -293,6 +312,17 @@ def _extract_tool_events(messages: list[BaseMessage]) -> list[ToolEvent]:
     return events
 
 
+def _has_wallet_read_after_final_settle(events: list[ToolEvent]) -> bool:
+    """Return True iff the agent queried its live wallet after a `done` settlement."""
+    last_done_idx = -1
+    for idx, ev in enumerate(events):
+        if ev.name == "bond_v2_settle" and ev.payload and ev.payload.get("result") == "done":
+            last_done_idx = idx
+    if last_done_idx == -1:
+        return False
+    return any(ev.name == "wallet_status" for ev in events[last_done_idx + 1 :])
+
+
 def _final_ai_text(messages: list[BaseMessage]) -> str:
     for msg in reversed(messages):
         if isinstance(msg, AIMessage) and msg.content:
@@ -400,12 +430,15 @@ async def run_both_scenes(
                 f"grace period (chain clock {fork_adv.get('clock')}, deadline "
                 f"{fork_adv.get('markDeadline')}). Your buyer USDC balance was {before_nd:.2f} "
                 f"USDC before opening and {after_open_nd:.2f} USDC after opening. Now settle "
-                "the open deal to claim back your buyer deposit together with the seller's "
-                "bond, and immediately after settlement succeeds read your new live wallet "
-                "balance (do not reuse the pre-open balance from earlier in this conversation). "
-                "Finally report your buyer USDC balance before opening, after opening, and "
-                "your newly read post-settlement balance along with the exact open delta, "
-                "settlement delta, net change, and settlement transaction signature."
+                "the defaulted deal to recover your buyer deposit plus the seller's non-zero "
+                "forfeited bond. Because the seller's forfeited bond makes your post-settlement "
+                "balance higher than your original starting balance—and settlement responses "
+                "only return a transaction signature without any balance—you cannot infer the "
+                "post-settlement amount from earlier numbers and must query your live wallet "
+                "after settlement completes before writing your summary. Finally report your "
+                "buyer USDC balance before opening, after opening, and your newly read "
+                "post-settlement balance along with the exact open delta, settlement delta, "
+                "net change, and settlement transaction signature."
             )
             turn2 = await agent.ainvoke(
                 {"messages": turn1["messages"] + [HumanMessage(content=settle_goal)]},
@@ -416,6 +449,20 @@ async def run_both_scenes(
                 (e.payload for e in reversed(events_1b) if e.name == "bond_v2_settle" and e.payload),
                 None,
             )
+            if (
+                final_settle_1
+                and final_settle_1.get("result") == "done"
+                and not _has_wallet_read_after_final_settle(events_1b)
+            ):
+                turn2 = await agent.ainvoke(
+                    {"messages": turn2["messages"] + [HumanMessage(content=POST_SETTLE_BALANCE_FOLLOWUP)]},
+                    config={"recursion_limit": recursion_limit},
+                )
+                events_1b = _extract_tool_events(turn2["messages"][len(turn1["messages"]) :])
+                final_settle_1 = next(
+                    (e.payload for e in reversed(events_1b) if e.name == "bond_v2_settle" and e.payload),
+                    None,
+                )
             after_settle_nd = await _read_buyer_usdc(session)
 
             no_deliver_res = NoDeliverSceneResult(
@@ -500,6 +547,20 @@ async def run_both_scenes(
                 (e.payload for e in reversed(events_2) if e.name == "bond_v2_settle" and e.payload),
                 None,
             )
+            if (
+                settle_2
+                and settle_2.get("result") == "done"
+                and not _has_wallet_read_after_final_settle(events_2)
+            ):
+                run2 = await agent.ainvoke(
+                    {"messages": run2["messages"] + [HumanMessage(content=POST_DELIVERED_SETTLE_FOLLOWUP)]},
+                    config={"recursion_limit": recursion_limit},
+                )
+                events_2 = _extract_tool_events(run2["messages"])
+                settle_2 = next(
+                    (e.payload for e in reversed(events_2) if e.name == "bond_v2_settle" and e.payload),
+                    None,
+                )
             after_settle_del = await _read_buyer_usdc(session)
 
             delivered_res = DeliveredSceneResult(
