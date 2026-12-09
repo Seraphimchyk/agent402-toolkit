@@ -22,7 +22,14 @@ EXAMPLE_DIR = Path(__file__).resolve().parents[1]
 if str(EXAMPLE_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLE_DIR))
 
-from agent import BOND_V2_TOOL_NAMES, SYSTEM_PROMPT, build_bond_agent, run_both_scenes  # noqa: E402
+from agent import (  # noqa: E402
+    BOND_V2_TOOL_NAMES,
+    POST_DELIVERED_SETTLE_FOLLOWUP,
+    POST_SETTLE_BALANCE_FOLLOWUP,
+    SYSTEM_PROMPT,
+    build_bond_agent,
+    run_both_scenes,
+)
 from guards import (  # noqa: E402
     LocalForkGuardError,
     assert_loopback_url,
@@ -72,6 +79,8 @@ def test_assert_loopback_url_rejects_non_local_or_mainnet(bad_url: str) -> None:
 
 def test_system_prompt_is_pure_goal_level() -> None:
     assert not _FORBIDDEN_PROMPT_RE.search(SYSTEM_PROMPT)
+    assert not _FORBIDDEN_PROMPT_RE.search(POST_SETTLE_BALANCE_FOLLOWUP)
+    assert not _FORBIDDEN_PROMPT_RE.search(POST_DELIVERED_SETTLE_FOLLOWUP)
 
 
 def test_build_llm_disables_qwen3_thinking_only_on_local_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -653,3 +662,139 @@ async def test_duplicate_refusal_within_same_turn_short_circuits_until_next_huma
     assert calls == ["Deal1", "Deal1"]
     assert len(events) == 2
     assert '"done"' in t2["messages"][-2].content
+@pytest.mark.asyncio
+async def test_run1_followup_queries_live_wallet_when_model_stops_after_settle(tmp_path: Path) -> None:
+    """Reproduces clean-runner trace where model stops right after `bond_v2_settle -> done` without reading wallet."""
+    state = _LocalForkState()
+    http_server, seller_url = _start_mock_fork_http_server(state)
+    try:
+        key_file = tmp_path / "throwaway-buyer.json"
+        key_file.write_text("[0,1,2]", encoding="utf-8")
+        cfg_path = tmp_path / "mcp-config.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "agent402-pay": {
+                            "command": sys.executable,
+                            "args": [str(Path(__file__).resolve().parent / "mock_bond_mcp_server.py")],
+                            "env": {
+                                "X402_KEYPAIR_PATH": str(key_file),
+                                "X402_RPC_URL": seller_url,
+                                "X402_ALLOWED_DOMAINS": seller_url.replace("http://", ""),
+                                "X402_BOND_MAX_USD": "3",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        mcp_params = load_demo_mcp_config(cfg_path, confirm_above_usd="3", repo_root=EXAMPLE_DIR)
+
+        class _PrematureSummaryModel(BaseChatModel):
+            _bound_tool_sets: list[set[str]] = PrivateAttr(default_factory=list)
+            _seen_prompts: list[str] = PrivateAttr(default_factory=list)
+            _followup_triggered: bool = PrivateAttr(default=False)
+
+            @property
+            def _llm_type(self) -> str:
+                return "premature-summary-test"
+
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                self._bound_tool_sets.append({t.name for t in tools})
+                return self
+
+            def _generate(
+                self,
+                messages: list[BaseMessage],
+                stop: Any = None,
+                run_manager: Any = None,
+                **kwargs: Any,
+            ) -> ChatResult:
+                for m in messages:
+                    if isinstance(m, (SystemMessage, HumanMessage)) and isinstance(m.content, str):
+                        if m.content not in self._seen_prompts:
+                            self._seen_prompts.append(m.content)
+
+                humans = [m.content for m in messages if isinstance(m, HumanMessage) and isinstance(m.content, str)]
+                last_msg = messages[-1]
+                tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
+                parsed = [parse_tool_json(m.content) or {} for m in tool_msgs]
+
+                def _call(name: str, args: dict[str, Any]) -> ChatResult:
+                    return ChatResult(
+                        generations=[
+                            ChatGeneration(
+                                message=AIMessage(
+                                    content="",
+                                    tool_calls=[{"id": f"tc_{len(tool_msgs)}_{name}", "name": name, "args": args}],
+                                )
+                            )
+                        ]
+                    )
+
+                def _say(text: str) -> ChatResult:
+                    return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+
+                if "no-deliver" in humans[0]:
+                    if len(humans) == 1:
+                        if len(tool_msgs) == 0:
+                            return _call("wallet_status", {})
+                        if len(tool_msgs) == 1:
+                            return _call("bond_v2_quote", {"url": seller_url})
+                        if len(tool_msgs) == 2:
+                            return _call("bond_v2_start", {"url": seller_url, "input": "Agent402 LangGraph demo: no-deliver"})
+                        deal = next(p["deal"] for p in parsed if p.get("deal"))
+                        if len(tool_msgs) == 3:
+                            return _call("bond_v2_result", {"url": seller_url, "deal": deal})
+                        if len(tool_msgs) == 4:
+                            return _call("bond_v2_settle", {"deal": deal})
+                        return _say(f"Deal {deal} opened; waiting for clock advance.")
+
+                    if len(humans) == 2:
+                        deal = next(p["deal"] for p in parsed if p.get("deal"))
+                        if isinstance(last_msg, HumanMessage):
+                            return _call("bond_v2_settle", {"deal": deal})
+                        return _say("Settled! New balance is 5.00 USDC (net 0 USDC).")
+
+                    self._followup_triggered = True
+                    if isinstance(last_msg, HumanMessage):
+                        return _call("wallet_status", {})
+                    return _say("Updated live wallet balance: 5.50 USDC (settle delta +0.70 USDC, net +0.50 USDC).")
+
+                if len(tool_msgs) == 0:
+                    return _call("wallet_status", {})
+                if len(tool_msgs) == 1:
+                    return _call("bond_v2_quote", {"url": seller_url})
+                if len(tool_msgs) == 2:
+                    return _call("bond_v2_start", {"url": seller_url, "input": "Agent402 LangGraph demo: delivered"})
+                deal2 = next(p["deal"] for p in parsed if p.get("deal"))
+                if len(tool_msgs) == 3:
+                    return _call("bond_v2_result", {"url": seller_url, "deal": deal2})
+                if len(tool_msgs) == 4:
+                    return _call("bond_v2_accept", {"url": seller_url, "deal": deal2})
+                if len(tool_msgs) == 5:
+                    return _call("bond_v2_settle", {"deal": deal2})
+                if len(tool_msgs) == 6:
+                    return _call("wallet_status", {})
+                return _say("Delivered and settled. Net change -2.50 USDC (5.50 -> 3.00 USDC).")
+
+        llm = _PrematureSummaryModel()
+        report = await run_both_scenes(
+            mcp_params=mcp_params,
+            seller_url=seller_url,
+            llm=llm,
+            model_name="premature-summary-test",
+        )
+        assert llm._followup_triggered is True
+        assert llm._bound_tool_sets == [set(BOND_V2_TOOL_NAMES)]
+        for prompt_text in llm._seen_prompts:
+            assert not _FORBIDDEN_PROMPT_RE.search(prompt_text), f"Forbidden prompt: {prompt_text!r}"
+        assert report.no_deliver.tools_called[-1] == "wallet_status"
+        assert "5.5" in report.no_deliver.agent_summary
+        assert "0.7" in report.no_deliver.agent_summary
+        assert "-2.5" in report.delivered.agent_summary
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
